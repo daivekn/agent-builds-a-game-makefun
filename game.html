@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>NEON DODGE — a tiny browser game built from one prompt</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #07030f; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+// NEON DODGE — built from one prompt: "Build me a tiny browser game — a neon one-button dodger."
+// One button: SPACE (or click / tap) flips your ship's direction. Dodge the falling blocks, grab the stars.
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+let W = 0, H = 0;
+function resize() { W = cv.width = innerWidth; H = cv.height = innerHeight; }
+addEventListener('resize', resize); resize();
+
+// Deterministic RNG so the demo run is reproducible.
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rnd = mulberry32(20261203);
+const DEMO = new URLSearchParams(location.search).has('demo');
+
+const ship = { x: 0.5, y: 0.82, dir: 1, speed: 0.55, r: 26, trail: [] };
+let blocks = [], stars = [], particles = [];
+let score = 0, dist = 0, speedMul = 1, alive = true, deadT = 0, t = 0, spawnT = 0, starT = 0;
+let flash = 0;
+
+function reset() {
+  blocks = []; stars = []; particles = [];
+  score = 0; dist = 0; speedMul = 1; alive = true; deadT = 0; t = 0; spawnT = 0; starT = 1.2;
+  ship.x = 0.5; ship.dir = 1; ship.trail = [];
+}
+reset();
+
+function flip() { if (alive) ship.dir *= -1; }
+addEventListener('keydown', (e) => { if (e.code === 'Space') { e.preventDefault(); flip(); } });
+addEventListener('pointerdown', flip);
+
+function spawnBlock() {
+  const w = 0.045 + rnd() * 0.05;
+  blocks.push({ x: rnd() * (1 - w), y: -0.08, w, h: 0.035 + rnd() * 0.03, v: 0.16 + rnd() * 0.1, hue: rnd() < 0.5 ? '#ff2e88' : '#ff7847' });
+}
+function spawnStar() { stars.push({ x: 0.05 + rnd() * 0.9, y: -0.05, v: 0.14, spin: rnd() * 6.28 }); }
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) particles.push({ x, y, vx: (rnd() - 0.5) * 0.5, vy: (rnd() - 0.5) * 0.5, life: 0.5 + rnd() * 0.5, color });
+}
+
+// Demo pilot: steer toward the nearest star, veer away from blocks about to hit the ship's lane.
+function demoPilot(dt) {
+  if (!alive) return;
+  let target = 0.5;
+  let bestStar = null, bd = 1e9;
+  for (const s of stars) { const d = Math.abs(s.x - ship.x) + Math.max(0, ship.y - s.y) * 0.3; if (d < bd) { bd = d; bestStar = s; } }
+  if (bestStar) target = bestStar.x;
+  for (const b of blocks) {
+    const cx = b.x + b.w / 2;
+    if (b.y > ship.y - 0.42 && b.y < ship.y + 0.05 && Math.abs(cx - ship.x) < b.w / 2 + 0.09) {
+      target = cx < ship.x ? Math.min(0.95, cx + b.w / 2 + 0.22) : Math.max(0.05, cx - b.w / 2 - 0.22);
+    }
+  }
+  const want = target > ship.x ? 1 : -1;
+  if (want !== ship.dir && Math.abs(target - ship.x) > 0.02) ship.dir = want;
+}
+
+function step(dt) {
+  t += dt;
+  if (DEMO) demoPilot(dt);
+  if (!alive) {
+    deadT += dt;
+    if (deadT > 1.1) reset();
+  } else {
+    speedMul = 1 + dist * 0.012;
+    dist += dt * speedMul;
+    score += dt * 10 * speedMul;
+    ship.x += ship.dir * ship.speed * dt;
+    if (ship.x < 0.03) { ship.x = 0.03; ship.dir = 1; }
+    if (ship.x > 0.97) { ship.x = 0.97; ship.dir = -1; }
+    ship.trail.push({ x: ship.x, y: ship.y, life: 0.35 });
+    spawnT -= dt;
+    if (spawnT <= 0) { spawnBlock(); spawnT = Math.max(0.28, 0.62 - dist * 0.008) * (0.7 + rnd() * 0.6); }
+    starT -= dt;
+    if (starT <= 0) { spawnStar(); starT = 1.4 + rnd() * 1.6; }
+  }
+  for (const b of blocks) b.y += b.v * speedMul * dt;
+  for (const s of stars) { s.y += s.v * speedMul * dt; s.spin += dt * 3; }
+  blocks = blocks.filter((b) => b.y < 1.1);
+  stars = stars.filter((s) => s.y < 1.1);
+  for (const p of particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt; }
+  particles = particles.filter((p) => p.life > 0);
+  for (const tr of ship.trail) tr.life -= dt;
+  ship.trail = ship.trail.filter((tr) => tr.life > 0);
+  flash = Math.max(0, flash - dt * 2);
+  if (alive) {
+    const sx = ship.x, sy = ship.y, sr = 0.016;
+    for (const b of blocks) {
+      if (sx > b.x - sr && sx < b.x + b.w + sr && sy > b.y - sr && sy < b.y + b.h + sr) {
+        alive = false; deadT = 0; flash = 1;
+        burst(sx, sy, '#00f6ff', 42);
+        break;
+      }
+    }
+    for (let i = stars.length - 1; i >= 0; i--) {
+      const s = stars[i];
+      if (Math.abs(s.x - sx) < 0.035 && Math.abs(s.y - sy) < 0.045) {
+        stars.splice(i, 1); score += 50; burst(s.x, s.y, '#ffe93d', 16);
+      }
+    }
+  }
+}
+
+function drawStar(x, y, r, rot) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(rot);
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const rr = i % 2 ? r * 0.45 : r, a = (i / 10) * Math.PI * 2 - Math.PI / 2;
+    ctx[i ? 'lineTo' : 'moveTo'](Math.cos(a) * rr, Math.sin(a) * rr);
+  }
+  ctx.closePath();
+  ctx.shadowColor = '#ffe93d'; ctx.shadowBlur = 18; ctx.fillStyle = '#ffe93d'; ctx.fill();
+  ctx.restore();
+}
+
+function draw() {
+  // Background: deep space gradient + drifting grid stars.
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#0b0524'); g.addColorStop(0.6, '#07030f'); g.addColorStop(1, '#160a2e');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = 'rgba(140,120,255,0.4)';
+  for (let i = 0; i < 90; i++) {
+    const hx = Math.sin(i * 127.1) * 43758.5453, hy = Math.sin(i * 311.7) * 12543.1234;
+    const x = (hx - Math.floor(hx)) * W;
+    const y = (((hy - Math.floor(hy)) + t * 0.015 * (1 + (i % 3))) % 1) * H;
+    ctx.fillRect(x, y, 2, 2);
+  }
+  // Lane glow under the ship.
+  ctx.fillStyle = 'rgba(0,246,255,0.05)';
+  ctx.fillRect(0, ship.y * H + 30, W, 3);
+  // Trail.
+  for (const tr of ship.trail) {
+    ctx.globalAlpha = tr.life * 0.7;
+    ctx.fillStyle = '#00f6ff';
+    ctx.beginPath(); ctx.arc(tr.x * W, tr.y * H + 16, 7 * tr.life * 2.4, 0, 6.29); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  // Blocks.
+  for (const b of blocks) {
+    ctx.shadowColor = b.hue; ctx.shadowBlur = 16;
+    ctx.fillStyle = b.hue;
+    ctx.fillRect(b.x * W, b.y * H, b.w * W, b.h * H);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = 'rgba(255,255,255,0.25)';
+    ctx.fillRect(b.x * W, b.y * H, b.w * W, 3);
+  }
+  // Stars.
+  for (const s of stars) drawStar(s.x * W, s.y * H, 15, s.spin);
+  // Particles.
+  for (const p of particles) { ctx.globalAlpha = Math.max(0, p.life); ctx.fillStyle = p.color; ctx.fillRect(p.x * W - 3, p.y * H - 3, 6, 6); }
+  ctx.globalAlpha = 1;
+  // Ship.
+  if (alive) {
+    const x = ship.x * W, y = ship.y * H, r = ship.r;
+    ctx.save(); ctx.translate(x, y);
+    ctx.shadowColor = '#00f6ff'; ctx.shadowBlur = 24;
+    ctx.beginPath();
+    ctx.moveTo(0, -r); ctx.lineTo(r * 0.8, r * 0.8); ctx.lineTo(0, r * 0.35); ctx.lineTo(-r * 0.8, r * 0.8);
+    ctx.closePath(); ctx.fillStyle = '#00f6ff'; ctx.fill();
+    ctx.shadowBlur = 0; ctx.fillStyle = '#ffffff';
+    ctx.beginPath(); ctx.arc(0, -r * 0.15, r * 0.22, 0, 6.29); ctx.fill();
+    ctx.restore();
+  }
+  // HUD.
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '700 34px system-ui, sans-serif';
+  ctx.fillText('NEON DODGE', 28, 48);
+  ctx.font = '600 24px system-ui, sans-serif';
+  ctx.fillStyle = '#9be9ff';
+  ctx.fillText('SCORE ' + Math.floor(score), 28, 86);
+  ctx.fillText('SPEED x' + speedMul.toFixed(1), 28, 118);
+  ctx.textAlign = 'right';
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  ctx.font = '500 22px system-ui, sans-serif';
+  ctx.fillText(DEMO ? 'DEMO — SPACE flips direction' : 'SPACE flips direction', W - 28, 48);
+  if (!alive) {
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ff2e88';
+    ctx.font = '800 64px system-ui, sans-serif';
+    ctx.fillText('CRASHED!', W / 2, H * 0.42);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '600 30px system-ui, sans-serif';
+    ctx.fillText('score ' + Math.floor(score) + ' — restarting…', W / 2, H * 0.42 + 52);
+  }
+  if (flash > 0) { ctx.fillStyle = `rgba(255,46,136,${flash * 0.25})`; ctx.fillRect(0, 0, W, H); }
+}
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  step(dt); draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+window.__game = { get score() { return Math.floor(score); }, get alive() { return alive; }, get t() { return t; } };
+</script>
+</body>
+</html>
